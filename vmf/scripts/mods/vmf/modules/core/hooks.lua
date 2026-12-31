@@ -26,6 +26,9 @@ local auto_table_meta = {__index = function(t, k) t[k] = {} return t[k] end }
 
 -- This table will hold all mod-specific data.
 local _registry = setmetatable({}, auto_table_meta)
+
+-- Maps the unique id of a hooked function to the function it replaced. That's the original function, or another
+-- unique id if a hooked function was copied and the copy is hooked too. Subclasses copy their parent's methods.
 _registry.uids = {}
 
 -- This table will hold all of the hooks, in the format of _hooks[hook_type]
@@ -100,23 +103,32 @@ end
 -- ##### Hook Creation ################################################################################################
 -- ####################################################################################################################
 
--- For any given original function, return the newest entry of the hook_chain.
+-- Return a function that goes from the given unique id to the original function, and calls the first origin hook on
+-- the way. The original function is only called when there is no origin hook.
+-- The origin hooks are looked up on every call, so they don't depend on load order.
+local function get_origin_or_orig(unique_id)
+    return function(...)
+        local func = unique_id
+        while _registry.uids[func] do
+            local origin_hook = _hooks[HOOK_TYPE_ORIGIN][func]
+            if origin_hook then
+                return origin_hook(...)
+            end
+            func = _registry.uids[func]
+        end
+        return func(...)
+    end
+end
+
+-- For any given unique id, return the newest entry of the hook_chain.
 -- Since all hooks of the chain contain the call to the previous one, we don't need to do any manual loops.
--- This continues until the end of the chain, where the original function is called.
-local function get_hook_chain(orig, unique_id)
-    local hook_registry = _hooks
-    local hooks = hook_registry[HOOK_TYPE_NORMAL][unique_id]
+-- This continues until the end of the chain, where the origin hook or the original function is called.
+local function get_hook_chain(unique_id)
+    local hooks = _hooks[HOOK_TYPE_NORMAL][unique_id]
     if hooks and #hooks > 0 then
         return hooks[#hooks]
     end
-    -- We can't simply return orig here, or it would cause origins to depend on load order.
-    return function(...)
-        if hook_registry[HOOK_TYPE_ORIGIN][unique_id] then
-            return hook_registry[HOOK_TYPE_ORIGIN][unique_id](...)
-        else
-            return orig(...)
-        end
-    end
+    return get_origin_or_orig(unique_id)
 end
 
 -- Returns a table containing hook data inside of it.
@@ -137,10 +149,9 @@ end
 local function create_specialized_hook(mod, unique_id, hook_type)
     local func
     local hook_data = _registry[mod][unique_id]
-    local orig = hook_data.orig
 
     -- Determine the previous function in the hook stack
-    local previous_hook = get_hook_chain(orig, unique_id)
+    local previous_hook = get_hook_chain(unique_id)
 
     if hook_type == HOOK_TYPE_NORMAL then
         func = function(...)
@@ -150,13 +161,15 @@ local function create_specialized_hook(mod, unique_id, hook_type)
                 return previous_hook(...)
             end
         end
-    -- Make sure hook_origin directly calls the original function if inactive.
+    -- An inactive hook_origin calls what the function would without it. That's the original function, or for a copy,
+    -- the origin hook of the function it was copied from.
     elseif hook_type == HOOK_TYPE_ORIGIN then
+        local replaced_function = get_origin_or_orig(_registry.uids[unique_id])
         func = function(...)
             if hook_data.active then
                 return hook_data.handler(...)
             else
-                return orig(...)
+                return replaced_function(...)
             end
         end
     elseif hook_type == HOOK_TYPE_SAFE then
@@ -176,7 +189,7 @@ end
 local function create_internal_hook(orig, obj, method)
     local fn -- Needs to be over two line to be usable within the closure.
     fn = function(...)
-        local hook_chain = get_hook_chain(orig, fn)
+        local hook_chain = get_hook_chain(fn)
         local num_values, values = get_return_values( hook_chain(...) )
 
         local safe_hooks = _hooks[HOOK_TYPE_SAFE][fn]
@@ -194,12 +207,13 @@ end
 
 -- This function handles the handling the hook data and adding them to the registry.
 -- Origin Hooks have to be unique by nature so we have to make sure we don't allow multiple mods to do it.
-local function create_hook(mod, orig, obj, method, handler, func_name, hook_type)
+-- replaced_function is the original function, or if it's a copy of a hooked function, the unique id of that function.
+local function create_hook(mod, orig, replaced_function, obj, method, handler, func_name, hook_type)
     local unique_id
 
     if not is_orig_hooked(obj, method) then
         unique_id = create_internal_hook(orig, obj, method)
-        _registry.uids[unique_id] = orig
+        _registry.uids[unique_id] = replaced_function
     else
         unique_id = obj[method]
     end
@@ -303,11 +317,13 @@ local function generic_hook(mod, obj, method, handler, func_name)
     end
     
     -- Edge Case: If someone hooks a copy of a function after its been hooked, point it back in the right direction
-    if _registry.uids[orig] then
+    -- The copy doesn't run the other function's normal and safe hooks, but it keeps its origin hook.
+    local replaced_function = orig
+    while _registry.uids[orig] do
         orig = _registry.uids[orig]
     end
 
-    return create_hook(mod, orig, obj, method, handler, func_name, hook_type)
+    return create_hook(mod, orig, replaced_function, obj, method, handler, func_name, hook_type)
 end
 
 local function generic_hook_toggle(mod, obj, method, enabled_state)
